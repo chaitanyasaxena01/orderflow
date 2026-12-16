@@ -125,14 +125,37 @@ export async function drainOutbox(limit = 50): Promise<number> {
   return enqueued;
 }
 
-/** Admin: mark FAILED outbox events back to PENDING for redrive. */
+/** Admin: mark FAILED outbox events back to PENDING and clear retained failed BullMQ jobs for redrive. */
 export async function redriveFailedOutbox(ids?: string[]): Promise<number> {
   const where = ids?.length
     ? { id: { in: ids }, status: 'FAILED' as const }
     : { status: 'FAILED' as const };
 
-  const result = await prisma.outboxEvent.updateMany({
+  const failedEvents = await prisma.outboxEvent.findMany({
     where,
+    select: { id: true, dedupeKey: true },
+  });
+  if (failedEvents.length === 0) return 0;
+
+  // Remove retained failed BullMQ jobs so drainOutbox() can re-enqueue with the same jobId.
+  try {
+    const q = getNotificationQueue();
+    for (const ev of failedEvents) {
+      const jobId = ev.dedupeKey.replace(/:/g, '__');
+      const existingJob = await q.getJob(jobId);
+      if (existingJob) {
+        const state = await existingJob.getState();
+        if (state === 'failed') {
+          await existingJob.remove();
+        }
+      }
+    }
+  } catch (err) {
+    logger.warn({ err }, 'Could not remove retained failed BullMQ jobs during redrive');
+  }
+
+  const result = await prisma.outboxEvent.updateMany({
+    where: { id: { in: failedEvents.map((e) => e.id) }, status: 'FAILED' },
     data: {
       status: 'PENDING',
       lastError: null,
@@ -211,10 +234,11 @@ export function createNotificationWorker(): Worker<NotificationJobData> {
         });
         incMetric('outbox.failed');
       } else {
+        // Keep status PROCESSING while BullMQ handles exponential backoff retries,
+        // avoiding race thrash with the 2s outbox poller.
         await prisma.outboxEvent.update({
           where: { id: job.data.outboxEventId },
           data: {
-            status: 'PENDING',
             lastError: err.message,
           },
         });

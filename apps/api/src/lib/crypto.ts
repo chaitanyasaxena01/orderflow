@@ -12,8 +12,25 @@ export function generateRefreshToken(): string {
   return randomBytes(48).toString('base64url');
 }
 
+function canonicalize(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map(canonicalize);
+  }
+  if (value && typeof value === 'object' && !(value instanceof Date)) {
+    const sorted: Record<string, unknown> = {};
+    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+      const v = (value as Record<string, unknown>)[key];
+      if (v !== undefined) {
+        sorted[key] = canonicalize(v);
+      }
+    }
+    return sorted;
+  }
+  return value;
+}
+
 export function generateIdempotencyRequestHash(body: unknown): string {
-  const normalized = JSON.stringify(body ?? {});
+  const normalized = JSON.stringify(canonicalize(body ?? {}));
   return sha256(normalized);
 }
 

@@ -7,7 +7,7 @@ import {
   verifyRefreshToken,
   parseDurationToMs,
 } from '../../lib/jwt.js';
-import { generateRefreshToken, hashToken } from '../../lib/crypto.js';
+import { hashToken } from '../../lib/crypto.js';
 import {
   AppError,
   ConflictError,
@@ -80,25 +80,18 @@ export async function login(input: LoginInput) {
 async function issueTokens(userId: string, email: string, role: 'CUSTOMER' | 'STAFF' | 'ADMIN') {
   const env = getEnv();
   const jti = randomUUID();
-  const rawRefresh = generateRefreshToken();
   const expiresAt = new Date(Date.now() + parseDurationToMs(env.JWT_REFRESH_EXPIRES_IN));
+
+  const accessToken = signAccessToken({ sub: userId, email, role });
+  const refreshTokenJwt = signRefreshToken({ sub: userId, jti });
 
   await prisma.refreshToken.create({
     data: {
       id: jti,
       userId,
-      tokenHash: hashToken(rawRefresh),
+      tokenHash: hashToken(refreshTokenJwt),
       expiresAt,
     },
-  });
-
-  const accessToken = signAccessToken({ sub: userId, email, role });
-  const refreshTokenJwt = signRefreshToken({ sub: userId, jti });
-
-  // Store hash of the JWT for revocation lookups
-  await prisma.refreshToken.update({
-    where: { id: jti },
-    data: { tokenHash: hashToken(refreshTokenJwt) },
   });
 
   return {
@@ -161,11 +154,19 @@ export async function refresh(refreshToken: string) {
     throw new UnauthorizedError('Account is not active');
   }
 
-  // Rotate: revoke old, issue new
-  await prisma.refreshToken.update({
-    where: { id: stored.id },
+  // Atomic rotation: only one concurrent refresh can claim revokedAt: null
+  const rotated = await prisma.refreshToken.updateMany({
+    where: { id: stored.id, revokedAt: null },
     data: { revokedAt: new Date() },
   });
+  if (rotated.count === 0) {
+    const revoked = await revokeAllRefreshTokens(stored.userId);
+    logger.warn(
+      { userId: stored.userId, jti: payload.jti, revoked },
+      'Concurrent refresh token reuse detected; revoked token family',
+    );
+    throw new UnauthorizedError('Refresh token reuse detected');
+  }
 
   const tokens = await issueTokens(stored.user.id, stored.user.email, stored.user.role);
   return { user: publicUser(stored.user), ...tokens };

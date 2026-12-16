@@ -333,4 +333,29 @@ describe('tier1/tier2 reliability features', () => {
     expect(adj.body.data.some((a: { type: string }) => a.type === 'RESTOCK')).toBe(true);
     expect(adj.body.meta).toBeDefined();
   });
+
+  it('admin inventory-adjustments endpoint preserves productId query filter', async () => {
+    const productA = await createProductWithStock(1, 500);
+    const productB = await createProductWithStock(1, 600);
+    const admin = await createUser({ role: 'ADMIN', email: 'adj-admin@test.local' });
+    const { accessToken } = await login(app, admin.user.email, admin.password);
+
+    await request(app)
+      .post(`/api/v1/inventory/${productA.id}/restock`)
+      .set('Authorization', `Bearer ${accessToken}`)
+      .send({ quantity: 2, reason: 'restock A' });
+    await request(app)
+      .post(`/api/v1/inventory/${productB.id}/restock`)
+      .set('Authorization', `Bearer ${accessToken}`)
+      .send({ quantity: 3, reason: 'restock B' });
+
+    const filtered = await request(app)
+      .get(`/api/v1/admin/inventory-adjustments?productId=${productA.id}`)
+      .set('Authorization', `Bearer ${accessToken}`);
+    expect(filtered.status).toBe(200);
+    expect(filtered.body.data.length).toBeGreaterThanOrEqual(1);
+    expect(
+      filtered.body.data.every((row: { productId: string }) => row.productId === productA.id),
+    ).toBe(true);
+  });
 });

@@ -7,10 +7,10 @@ import {
 } from '../../src/lib/crypto.js';
 
 describe('crypto helpers', () => {
-  it('hashes request bodies for idempotency', () => {
-    const a = generateIdempotencyRequestHash({ a: 1 });
-    const b = generateIdempotencyRequestHash({ a: 1 });
-    const c = generateIdempotencyRequestHash({ a: 2 });
+  it('hashes request bodies canonically regardless of key order', () => {
+    const a = generateIdempotencyRequestHash({ a: 1, nested: { z: 2, y: 3 } });
+    const b = generateIdempotencyRequestHash({ nested: { y: 3, z: 2 }, a: 1 });
+    const c = generateIdempotencyRequestHash({ a: 2, nested: { z: 2, y: 3 } });
     expect(a).toBe(b);
     expect(a).not.toBe(c);
   });

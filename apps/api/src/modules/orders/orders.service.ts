@@ -14,7 +14,11 @@ import {
   ValidationError,
 } from '../../lib/errors.js';
 import { generateIdempotencyRequestHash } from '../../lib/crypto.js';
-import { releaseReservation, reserveInventory } from '../inventory/inventory.service.js';
+import {
+  releaseReservation,
+  reserveInventory,
+  returnSoldInventory,
+} from '../inventory/inventory.service.js';
 import { buildPaginationMeta } from '../../lib/response.js';
 import { incMetric } from '../../lib/metrics.js';
 import { logger } from '../../lib/logger.js';
@@ -87,9 +91,14 @@ function isRetryableCheckoutError(err: unknown): boolean {
   const code = (err as { code?: string }).code;
   const message = String((err as { message?: string }).message ?? '');
   const metaMsg = String((err as { meta?: { message?: string } }).meta?.message ?? '');
+  const combined = `${message} ${metaMsg}`.toLowerCase();
   return (
     code === 'P2034' ||
-    (code === 'P2010' && (message.includes('40001') || metaMsg.includes('concurrent')))
+    (code === 'P2010' &&
+      (combined.includes('40001') ||
+        combined.includes('40p01') ||
+        combined.includes('concurrent') ||
+        combined.includes('deadlock')))
   );
 }
 
@@ -154,26 +163,32 @@ async function checkoutOnce(
   });
 
   if (existing) {
-    if (existing.requestHash !== requestHash) {
-      throw new AppError(
-        'IDEMPOTENCY_KEY_REUSED',
-        'Idempotency-Key was already used with a different request body',
-        409,
-      );
+    if (existing.expiresAt <= new Date()) {
+      await prisma.idempotencyKey.deleteMany({
+        where: { id: existing.id, expiresAt: { lte: new Date() } },
+      });
+    } else {
+      if (existing.requestHash !== requestHash) {
+        throw new AppError(
+          'IDEMPOTENCY_KEY_REUSED',
+          'Idempotency-Key was already used with a different request body',
+          409,
+        );
+      }
+      // Incomplete placeholder from a crashed attempt
+      if (existing.responseStatus === 0) {
+        throw new AppError(
+          'IDEMPOTENCY_IN_PROGRESS',
+          'A checkout with this Idempotency-Key is already in progress; retry shortly',
+          409,
+        );
+      }
+      return {
+        status: existing.responseStatus,
+        body: existing.responseBody as Record<string, unknown>,
+        fromCache: true,
+      };
     }
-    // Incomplete placeholder from a crashed attempt
-    if (existing.responseStatus === 0) {
-      throw new AppError(
-        'IDEMPOTENCY_IN_PROGRESS',
-        'A checkout with this Idempotency-Key is already in progress; retry shortly',
-        409,
-      );
-    }
-    return {
-      status: existing.responseStatus,
-      body: existing.responseBody as Record<string, unknown>,
-      fromCache: true,
-    };
   }
 
   // Perform checkout in a transaction.
@@ -181,10 +196,11 @@ async function checkoutOnce(
   try {
     const result = await prisma.$transaction(
       async (tx) => {
-        // Insert idempotency placeholder early to win races
-        try {
-          await tx.idempotencyKey.create({
-            data: {
+        // Insert idempotency placeholder via ON CONFLICT DO NOTHING so duplicate
+        // concurrent requests never raise 23505 and abort the PG transaction (25P02).
+        const inserted = await tx.idempotencyKey.createMany({
+          data: [
+            {
               userId,
               scope,
               key: idempotencyKey,
@@ -193,9 +209,11 @@ async function checkoutOnce(
               responseBody: {},
               expiresAt,
             },
-          });
-        } catch {
-          // Unique violation — concurrent duplicate
+          ],
+          skipDuplicates: true,
+        });
+
+        if (inserted.count === 0) {
           const raced = await tx.idempotencyKey.findUnique({
             where: {
               userId_scope_key: { userId, scope, key: idempotencyKey },
@@ -215,7 +233,6 @@ async function checkoutOnce(
               409,
             );
           }
-          // Still processing or empty — wait isn't practical; treat as conflict for safety
           throw new AppError(
             'IDEMPOTENCY_IN_PROGRESS',
             'A checkout with this Idempotency-Key is already in progress',
@@ -238,8 +255,11 @@ async function checkoutOnce(
           throw new AppError('EMPTY_CART', 'Cart is empty', 400);
         }
 
-        // Lock inventory rows (row-level) to serialize concurrent checkouts
-        for (const item of cart.items) {
+        // Lock inventory rows in deterministic productId order to prevent multi-item deadlocks
+        const sortedItems = [...cart.items].sort((a, b) =>
+          a.productId.localeCompare(b.productId),
+        );
+        for (const item of sortedItems) {
           await tx.$queryRaw`
             SELECT id FROM inventory
             WHERE product_id = ${item.productId}::uuid
@@ -256,7 +276,7 @@ async function checkoutOnce(
           lineTotalCents: number;
         }> = [];
 
-        for (const item of cart.items) {
+        for (const item of sortedItems) {
           const product = item.product;
           if (!product.isActive || product.archivedAt) {
             throw new AppError(
@@ -333,20 +353,23 @@ async function checkoutOnce(
 
         const user = await tx.user.findUniqueOrThrow({ where: { id: userId } });
 
-        await tx.outboxEvent.create({
-          data: {
-            eventType: OUTBOX_EVENT_TYPES.ORDER_CREATED,
-            dedupeKey: `order.created:${order.id}`,
-            payload: {
-              orderId: order.id,
-              userId,
-              email: user.email,
-              firstName: user.firstName,
-              totalCents: order.totalCents,
-              currency: order.currency,
+        await tx.outboxEvent.createMany({
+          data: [
+            {
+              eventType: OUTBOX_EVENT_TYPES.ORDER_CREATED,
+              dedupeKey: `order.created:${order.id}`,
+              payload: {
+                orderId: order.id,
+                userId,
+                email: user.email,
+                firstName: user.firstName,
+                totalCents: order.totalCents,
+                currency: order.currency,
+              },
+              status: 'PENDING',
             },
-            status: 'PENDING',
-          },
+          ],
+          skipDuplicates: true,
         });
 
         const responseBody = {
@@ -427,6 +450,12 @@ export async function getOrder(orderId: string, userId: string, role: string) {
 
 export async function cancelOrder(orderId: string, userId: string, role: string) {
   return prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`
+      SELECT id FROM orders
+      WHERE id = ${orderId}::uuid
+      FOR UPDATE
+    `;
+
     const order = await tx.order.findUnique({
       where: { id: orderId },
       include: { items: true, payment: true },
@@ -438,7 +467,7 @@ export async function cancelOrder(orderId: string, userId: string, role: string)
       throw new ForbiddenError('You cannot cancel this order');
     }
 
-    if (!['PENDING_PAYMENT', 'PAYMENT_FAILED', 'PAID', 'PROCESSING'].includes(order.status)) {
+    if (!canTransitionOrder(order.status, 'CANCELLED')) {
       throw new AppError(
         'INVALID_STATUS',
         `Order in status ${order.status} cannot be cancelled`,
@@ -446,9 +475,13 @@ export async function cancelOrder(orderId: string, userId: string, role: string)
       );
     }
 
-    // Release reserved inventory for unpaid orders; for paid, convert would already have happened
-    if (order.status === 'PENDING_PAYMENT' || order.status === 'PAYMENT_FAILED') {
-      for (const item of order.items) {
+    const sortedItems = [...order.items].sort((a, b) =>
+      a.productId.localeCompare(b.productId),
+    );
+
+    // Only PENDING_PAYMENT still holds a reservation (PAYMENT_FAILED already released it).
+    if (order.status === 'PENDING_PAYMENT') {
+      for (const item of sortedItems) {
         await releaseReservation(tx, item.productId, item.quantity);
         const inv = await tx.inventory.findUnique({ where: { productId: item.productId } });
         if (inv) {
@@ -464,12 +497,34 @@ export async function cancelOrder(orderId: string, userId: string, role: string)
           });
         }
       }
+    } else if (order.status === 'PAID' || order.status === 'PROCESSING') {
+      for (const item of sortedItems) {
+        await returnSoldInventory(tx, item.productId, item.quantity);
+        const inv = await tx.inventory.findUnique({ where: { productId: item.productId } });
+        if (inv) {
+          await tx.inventoryAdjustment.create({
+            data: {
+              productId: item.productId,
+              inventoryId: inv.id,
+              type: 'RETURN',
+              quantityDelta: item.quantity,
+              reason: 'paid order cancelled',
+              metadata: { orderId: order.id },
+            },
+          });
+        }
+      }
     }
 
     if (order.payment && order.payment.status === 'PENDING') {
       await tx.payment.update({
         where: { id: order.payment.id },
         data: { status: 'FAILED', failedAt: new Date(), failureReason: 'order cancelled' },
+      });
+    } else if (order.payment && order.payment.status === 'SUCCEEDED') {
+      await tx.payment.update({
+        where: { id: order.payment.id },
+        data: { status: 'REFUNDED', refundedAt: new Date() },
       });
     }
 
@@ -480,21 +535,22 @@ export async function cancelOrder(orderId: string, userId: string, role: string)
     });
 
     const user = await tx.user.findUniqueOrThrow({ where: { id: order.userId } });
-    await tx.outboxEvent.create({
-      data: {
-        eventType: OUTBOX_EVENT_TYPES.ORDER_CANCELLED,
-        dedupeKey: `order.cancelled:${order.id}`,
-        payload: {
-          orderId: order.id,
-          userId: order.userId,
-          email: user.email,
-          firstName: user.firstName,
-          totalCents: order.totalCents,
+    await tx.outboxEvent.createMany({
+      data: [
+        {
+          eventType: OUTBOX_EVENT_TYPES.ORDER_CANCELLED,
+          dedupeKey: `order.cancelled:${order.id}`,
+          payload: {
+            orderId: order.id,
+            userId: order.userId,
+            email: user.email,
+            firstName: user.firstName,
+            totalCents: order.totalCents,
+          },
+          status: 'PENDING',
         },
-        status: 'PENDING',
-      },
-    }).catch(() => {
-      // dedupe unique — already cancelled notification
+      ],
+      skipDuplicates: true,
     });
 
     return serializeOrder(updated);
@@ -526,6 +582,11 @@ export async function transitionOrder(
   const targetStatus = FULFILLMENT_ACTIONS[action] as OrderStatus;
 
   return prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`
+      SELECT id FROM orders
+      WHERE id = ${orderId}::uuid
+      FOR UPDATE
+    `;
     const order = await tx.order.findUnique({
       where: { id: orderId },
       include: { items: true, payment: true },
