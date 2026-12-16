@@ -222,4 +222,149 @@ describe('cart and checkout', () => {
     expect(inv.availableQuantity).toBe(2);
     expect(inv.reservedQuantity).toBe(0);
   });
+
+  it('does not double-release inventory when cancelling a PAYMENT_FAILED order', async () => {
+    const product = await createProductWithStock(5, 1000);
+    const { user, password } = await createUser();
+    const { accessToken } = await login(app, user.email, password);
+
+    await request(app)
+      .post('/api/v1/cart/items')
+      .set('Authorization', `Bearer ${accessToken}`)
+      .send({ productId: product.id, quantity: 2 });
+
+    const checkout = await request(app)
+      .post('/api/v1/checkout')
+      .set('Authorization', `Bearer ${accessToken}`)
+      .set('Idempotency-Key', 'cancel-after-fail')
+      .send({});
+
+    const orderId = checkout.body.data.id as string;
+    const paymentId = checkout.body.data.payment.id as string;
+    const failBody = JSON.stringify({
+      event: 'payment.failed',
+      paymentId,
+      orderId,
+      reason: 'insufficient funds',
+    });
+
+    const wh = await request(app)
+      .post('/api/v1/webhooks/payments')
+      .set(signedWebhookHeaders(failBody, 'evt-fail-then-cancel'))
+      .send(failBody);
+    expect(wh.status).toBe(200);
+
+    const cancel = await request(app)
+      .post(`/api/v1/orders/${orderId}/cancel`)
+      .set('Authorization', `Bearer ${accessToken}`);
+    expect(cancel.status).toBe(200);
+    expect(cancel.body.data.status).toBe('CANCELLED');
+
+    const inv = await prisma.inventory.findUniqueOrThrow({
+      where: { productId: product.id },
+    });
+    expect(inv.availableQuantity).toBe(5);
+    expect(inv.reservedQuantity).toBe(0);
+  });
+
+  it('blocks late payment.succeeded after cancel and rolls back dedupe on failed webhook tx', async () => {
+    const product = await createProductWithStock(4, 1000);
+    const { user, password } = await createUser();
+    const { accessToken } = await login(app, user.email, password);
+
+    await request(app)
+      .post('/api/v1/cart/items')
+      .set('Authorization', `Bearer ${accessToken}`)
+      .send({ productId: product.id, quantity: 1 });
+
+    const checkout = await request(app)
+      .post('/api/v1/checkout')
+      .set('Authorization', `Bearer ${accessToken}`)
+      .set('Idempotency-Key', 'late-webhook-check')
+      .send({});
+
+    const orderId = checkout.body.data.id as string;
+    const paymentId = checkout.body.data.payment.id as string;
+
+    // 1) Wrong amountCents fails inside tx and must NOT persist PaymentWebhookEvent
+    const badAmountBody = JSON.stringify({
+      event: 'payment.succeeded',
+      paymentId,
+      orderId,
+      amountCents: 999999,
+    });
+    const badRes = await request(app)
+      .post('/api/v1/webhooks/payments')
+      .set(signedWebhookHeaders(badAmountBody, 'evt-rollback-retry'))
+      .send(badAmountBody);
+    expect(badRes.status).toBe(400);
+    expect(badRes.body.error.code).toBe('AMOUNT_MISMATCH');
+
+    const storedEvent = await prisma.paymentWebhookEvent.findUnique({
+      where: { providerEventId: 'evt-rollback-retry' },
+    });
+    expect(storedEvent).toBeNull();
+
+    // 2) Cancel the order, then send a late payment.succeeded — must return 409 and never oversell
+    const cancel = await request(app)
+      .post(`/api/v1/orders/${orderId}/cancel`)
+      .set('Authorization', `Bearer ${accessToken}`);
+    expect(cancel.status).toBe(200);
+
+    const lateBody = JSON.stringify({
+      event: 'payment.succeeded',
+      paymentId,
+      orderId,
+      amountCents: 1000,
+    });
+    const lateRes = await request(app)
+      .post('/api/v1/webhooks/payments')
+      .set(signedWebhookHeaders(lateBody, 'evt-late-after-cancel'))
+      .send(lateBody);
+    expect(lateRes.status).toBe(409);
+    expect(lateRes.body.error.code).toBe('INVALID_PAYMENT_STATE');
+
+    const order = await prisma.order.findUniqueOrThrow({ where: { id: orderId } });
+    expect(order.status).toBe('CANCELLED');
+    const inv = await prisma.inventory.findUniqueOrThrow({ where: { productId: product.id } });
+    expect(inv.availableQuantity).toBe(4);
+    expect(inv.soldQuantity).toBe(0);
+  });
+
+  it('returns sold inventory and marks payment REFUNDED when cancelling a PAID order', async () => {
+    const product = await createProductWithStock(5, 1000);
+    const { user, password } = await createUser();
+    const { accessToken } = await login(app, user.email, password);
+
+    await request(app)
+      .post('/api/v1/cart/items')
+      .set('Authorization', `Bearer ${accessToken}`)
+      .send({ productId: product.id, quantity: 2 });
+
+    const checkout = await request(app)
+      .post('/api/v1/checkout')
+      .set('Authorization', `Bearer ${accessToken}`)
+      .set('Idempotency-Key', 'cancel-paid')
+      .send({});
+
+    const orderId = checkout.body.data.id as string;
+    const paymentId = checkout.body.data.payment.id as string;
+    const payBody = JSON.stringify({ event: 'payment.succeeded', paymentId, orderId });
+    const wh = await request(app)
+      .post('/api/v1/webhooks/payments')
+      .set(signedWebhookHeaders(payBody, 'evt-paid-then-cancel'))
+      .send(payBody);
+    expect(wh.status).toBe(200);
+
+    const cancel = await request(app)
+      .post(`/api/v1/orders/${orderId}/cancel`)
+      .set('Authorization', `Bearer ${accessToken}`);
+    expect(cancel.status).toBe(200);
+    expect(cancel.body.data.status).toBe('CANCELLED');
+    expect(cancel.body.data.payment.status).toBe('REFUNDED');
+
+    const inv = await prisma.inventory.findUniqueOrThrow({ where: { productId: product.id } });
+    expect(inv.availableQuantity).toBe(5);
+    expect(inv.soldQuantity).toBe(0);
+  });
 });

@@ -62,6 +62,11 @@ export async function restock(productId: string, quantity: number, reason: strin
   }
 
   return prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`
+      SELECT id FROM inventory
+      WHERE product_id = ${productId}::uuid
+      FOR UPDATE
+    `;
     const inv = await tx.inventory.findUnique({ where: { productId } });
     if (!inv) {
       throw new NotFoundError('Inventory not found for product');
@@ -103,6 +108,11 @@ export async function adjustInventory(
   }
 
   return prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`
+      SELECT id FROM inventory
+      WHERE product_id = ${productId}::uuid
+      FOR UPDATE
+    `;
     const inv = await tx.inventory.findUnique({ where: { productId } });
     if (!inv) {
       throw new NotFoundError('Inventory not found for product');
@@ -207,6 +217,21 @@ export async function convertReservationToSold(
     UPDATE inventory
     SET reserved_quantity = GREATEST(0, reserved_quantity - ${quantity}),
         sold_quantity = sold_quantity + ${quantity},
+        version = version + 1,
+        updated_at = NOW()
+    WHERE product_id = ${productId}::uuid
+  `;
+}
+
+export async function returnSoldInventory(
+  tx: Parameters<Parameters<typeof prisma.$transaction>[0]>[0],
+  productId: string,
+  quantity: number,
+): Promise<void> {
+  await tx.$executeRaw`
+    UPDATE inventory
+    SET available_quantity = available_quantity + ${quantity},
+        sold_quantity = GREATEST(0, sold_quantity - ${quantity}),
         version = version + 1,
         updated_at = NOW()
     WHERE product_id = ${productId}::uuid

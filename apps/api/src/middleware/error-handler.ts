@@ -28,14 +28,42 @@ export function errorHandler(
     return;
   }
 
-  // Prisma serialization / write conflicts
+  if (
+    err instanceof SyntaxError &&
+    'status' in err &&
+    (err as SyntaxError & { status?: unknown }).status === 400 &&
+    'body' in err
+  ) {
+    sendError(res, 400, 'INVALID_JSON', 'Malformed JSON request body', requestId);
+    return;
+  }
+
+  // Prisma known errors & serialization/deadlock conflicts
   if (err && typeof err === 'object' && 'code' in err) {
-    const prismaErr = err as { code?: string; message?: string; meta?: { message?: string } };
+    const prismaErr = err as {
+      code?: string;
+      message?: string;
+      meta?: { code?: string; message?: string };
+    };
+    const metaMessage = (prismaErr.meta?.message ?? prismaErr.message ?? '').toLowerCase();
+    if (
+      prismaErr.code === 'P2023' ||
+      (prismaErr.code === 'P2010' &&
+        (prismaErr.meta?.code === '22P02' || metaMessage.includes('22p02')))
+    ) {
+      sendError(res, 400, 'INVALID_ID', 'Invalid resource identifier format', requestId);
+      return;
+    }
+    if (prismaErr.code === 'P2002') {
+      sendError(res, 409, 'CONFLICT', 'Resource already exists', requestId);
+      return;
+    }
     if (prismaErr.code === 'P2034' || prismaErr.code === 'P2010') {
-      const message = prismaErr.meta?.message ?? prismaErr.message ?? '';
       if (
-        message.includes('concurrent') ||
-        message.includes('40001') ||
+        metaMessage.includes('concurrent') ||
+        metaMessage.includes('40001') ||
+        metaMessage.includes('40p01') ||
+        metaMessage.includes('deadlock') ||
         prismaErr.code === 'P2034'
       ) {
         sendError(

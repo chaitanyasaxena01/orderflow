@@ -74,4 +74,50 @@ describe('inventory concurrency', () => {
     expect(inv.availableQuantity).toBeGreaterThanOrEqual(0);
     expect(inv.reservedQuantity).toBeGreaterThanOrEqual(0);
   });
+
+  it('handles concurrent identical Idempotency-Key checkouts without 25P02 500 errors', async () => {
+    const product = await createProductWithStock(5, 1000);
+    const { user, password } = await createUser({ email: 'idem-race@test.local' });
+    const { accessToken } = await login(app, user.email, password);
+
+    await request(app)
+      .post('/api/v1/cart/items')
+      .set('Authorization', `Bearer ${accessToken}`)
+      .send({ productId: product.id, quantity: 1 });
+
+    const [r1, r2] = await Promise.all([
+      request(app)
+        .post('/api/v1/checkout')
+        .set('Authorization', `Bearer ${accessToken}`)
+        .set('Idempotency-Key', 'concurrent-same-key')
+        .send({}),
+      request(app)
+        .post('/api/v1/checkout')
+        .set('Authorization', `Bearer ${accessToken}`)
+        .set('Idempotency-Key', 'concurrent-same-key')
+        .send({}),
+    ]);
+
+    expect([r1.status, r2.status].every((s) => s === 201 || s === 409)).toBe(true);
+    expect([r1.status, r2.status]).toContain(201);
+
+    const orders = await prisma.order.findMany({ where: { userId: user.id } });
+    expect(orders).toHaveLength(1);
+    const inv = await prisma.inventory.findUniqueOrThrow({ where: { productId: product.id } });
+    expect(inv.availableQuantity).toBe(4);
+    expect(inv.reservedQuantity).toBe(1);
+  });
+
+  it('prevents concurrent refresh token rotation double-spend', async () => {
+    const { user, password } = await createUser({ email: 'refresh-race@test.local' });
+    const tokens = await login(app, user.email, password);
+
+    const [r1, r2] = await Promise.all([
+      request(app).post('/api/v1/auth/refresh').send({ refreshToken: tokens.refreshToken }),
+      request(app).post('/api/v1/auth/refresh').send({ refreshToken: tokens.refreshToken }),
+    ]);
+
+    const statuses = [r1.status, r2.status].sort();
+    expect(statuses).toEqual([200, 401]);
+  });
 });

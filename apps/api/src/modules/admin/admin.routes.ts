@@ -232,14 +232,20 @@ adminRouter.get(
   },
 );
 
+const inventoryAdjustmentsQuerySchema = paginationSchema.extend({
+  productId: z.string().uuid().optional(),
+});
+
 adminRouter.get(
   '/inventory-adjustments',
-  validate(paginationSchema, 'query'),
+  validate(inventoryAdjustmentsQuerySchema, 'query'),
   async (req, res, next) => {
     try {
-      const { page, limit } = req.query as unknown as { page: number; limit: number };
-      const productId =
-        typeof req.query.productId === 'string' ? req.query.productId : undefined;
+      const { page, limit, productId } = req.query as unknown as {
+        page: number;
+        limit: number;
+        productId?: string;
+      };
 
       const where = productId ? { productId } : {};
       const [total, rows] = await Promise.all([
