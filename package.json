@@ -31,12 +31,12 @@
   },
   "devDependencies": {
     "@types/node": "^20.17.10",
-    "@typescript-eslint/eslint-plugin": "^8.71.1",
+    "@typescript-eslint/eslint-plugin": "^8.76.0",
     "@typescript-eslint/parser": "^8.18.1",
     "eslint": "^8.57.1",
-    "prettier": "^3.9.10",
+    "prettier": "^3.10.3",
     "prisma": "^6.1.0",
-    "tsx": "^4.23.15",
+    "tsx": "^4.23.16",
     "typescript": "^5.7.2"
   },
   "dependencies": {
